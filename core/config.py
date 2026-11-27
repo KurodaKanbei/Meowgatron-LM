@@ -1,6 +1,8 @@
-"""The configuration of our first model and training run."""
+"""Model, data, training and parallel configuration."""
 
 from dataclasses import dataclass, field
+
+from omegaconf import MISSING
 
 
 @dataclass(frozen=True)
@@ -8,6 +10,7 @@ class ModelConfig:
     vocab_size: int = 50_257
     hidden_size: int = 128
     num_heads: int = 4
+    head_dim: int = MISSING
     mlp_hidden_size: int = 512
     max_seq_len: int = 128
     num_layers: int = 1
@@ -27,6 +30,8 @@ class TrainConfig:
 @dataclass(frozen=True)
 class DistributedConfig:
     pipeline_layout: list[int] = field(default_factory=lambda: [1])
+    virtual_pipeline_size: int = 1
+    overlap_p2p: bool = False
 
 
 @dataclass(frozen=True)

@@ -1,0 +1,157 @@
+"""VPP compute order and matched point-to-point transfers."""
+
+from collections import deque
+from functools import lru_cache
+from typing import NamedTuple
+
+import torch
+import torch.distributed as dist
+
+
+class Action(NamedTuple):
+    forward: bool
+    stage: int  # Logical stage, in model order.
+    batch: int
+
+    def downstream(self, stages):
+        stage = self.stage + (1 if self.forward else -1)
+        if 0 <= stage < stages:
+            return Action(self.forward, stage, self.batch)
+        return None
+
+
+def _rank_order(rank, pp, chunks, batches):
+    # Work through one group of microbatches on a chunk before switching.
+    rounds = max(1, batches // pp)
+    if batches % rounds:
+        raise ValueError(
+            f"VPP requires {batches} microbatches to be divisible by {rounds} rounds "
+            "(max(1, microbatches // pipeline_size))"
+        )
+    group_size = batches // rounds
+    group_order = [
+        (chunk, batch)
+        for start in range(0, batches, group_size)
+        for chunk in range(chunks)
+        for batch in range(start, start + group_size)
+    ]
+    forward = [Action(True, c * pp + rank, m) for c, m in group_order]
+    backward = [Action(False, (chunks - 1 - c) * pp + rank, m) for c, m in group_order]
+    warmup = min(len(forward), group_size * (chunks - 1) + 2 * (pp - rank - 1))
+    steady = len(forward) - warmup
+    return deque(
+        forward[:warmup]
+        + [op for pair in zip(forward[warmup:], backward[:steady]) for op in pair]
+        + backward[steady:]
+    )
+
+
+@lru_cache(maxsize=16)
+def schedule(pp, chunks, batches):
+    """Group independent compute actions into columns, one action per rank."""
+    orders = [_rank_order(rank, pp, chunks, batches) for rank in range(pp)]
+    done = set()
+    columns = []
+    while any(orders):
+        column = []
+        for order in orders:
+            action = order[0] if order else None
+            if action is not None:
+                fwd, stage, batch = action
+                if fwd:
+                    ready = stage == 0 or Action(True, stage - 1, batch) in done
+                else:
+                    ready = Action(True, stage, batch) in done and (
+                        stage == pp * chunks - 1
+                        or Action(False, stage + 1, batch) in done
+                    )
+                if ready:
+                    column.append(order.popleft())
+                    continue
+            column.append(None)
+        if not any(column):
+            raise RuntimeError("unsatisfied VPP schedule dependencies")
+        done.update(action for action in column if action is not None)
+        columns.append(tuple(column))
+    return tuple(columns)
+
+
+@lru_cache(maxsize=16)
+def communication_schedule(pp, chunks, batches, overlap):
+    """Interleave compute and exchanges; split activations and gradients for overlap."""
+    operations = [[] for _ in range(pp)]
+    directions = ((True,), (False,)) if overlap else ((True, False),)
+    for column in schedule(pp, chunks, batches):
+        # With overlap, post activation receives before independent backward work.
+        for phase in directions:
+            transfers = [[] for _ in range(pp)]
+            for rank, action in enumerate(column):
+                if action is None or action.forward not in phase:
+                    continue
+                operations[rank].append(("compute", action))
+                consumer = action.downstream(pp * chunks)
+                if consumer is not None:
+                    transfers[rank].append(("send", action))
+                    transfers[consumer.stage % pp].append(("recv", consumer))
+            for rank, batch in enumerate(transfers):
+                if batch:
+                    operations[rank].append(("exchange", tuple(batch)))
+    return tuple(tuple(ops) for ops in operations)
+
+
+def run_vpp(
+    forward, backward, pp_ranks, group, rank, chunks, batches, shape, device, overlap
+):
+    pp = len(pp_ranks)
+    received = {}
+    sends = deque()
+    output = None
+    for operation, payload in communication_schedule(pp, chunks, batches, overlap)[
+        rank
+    ]:
+        # Keep send storage alive until the backend has finished reading it.
+        while sends and all(work.is_completed() for work in sends[0][1]):
+            sends.popleft()
+        if operation == "compute":
+            action = payload
+            incoming = None
+            if action in received:
+                incoming, works = received.pop(action)
+                for work in works:
+                    work.wait()
+                # The send queue shares this batch; each Work is waited once.
+                works.clear()
+            chunk = action.stage // pp
+            if action.forward:
+                output = forward(action.batch, incoming, chunk)
+            else:
+                output = backward(action.batch, incoming, chunk)
+            continue
+
+        p2p_ops = []
+        incoming = []
+        send_tensor = None
+        for transfer, action in payload:
+            direction = 1 if action.forward else -1
+            if transfer == "send":
+                tensor = send_tensor = output.detach()
+                peer = (action.stage + direction) % pp
+                op = dist.isend
+            else:
+                tensor = torch.empty(shape, dtype=torch.float32, device=device)
+                incoming.append((action, tensor))
+                peer = (action.stage - direction) % pp
+                op = dist.irecv
+            p2p_ops.append(dist.P2POp(op, tensor, pp_ranks[peer], group))
+        works = dist.batch_isend_irecv(p2p_ops)
+        if not overlap:
+            for work in works:
+                work.wait()
+            works.clear()
+        for action, tensor in incoming:
+            received[action] = (tensor, works)
+        if send_tensor is not None and works:
+            sends.append((send_tensor, works))
+    for tensor, works in sends:
+        for work in works:
+            work.wait()

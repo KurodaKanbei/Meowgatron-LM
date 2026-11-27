@@ -1,4 +1,4 @@
-"""Assemble and train the first Meow model on a local FineWeb-Edu snapshot."""
+"""Train Meow on a local FineWeb-Edu dataset."""
 
 import argparse
 import importlib.metadata
@@ -46,11 +46,17 @@ def main(argv=None):
     config_path = args.config.expanduser().resolve()
     config = load_config(config_path, args.overrides)
     layout = config.distributed.pipeline_layout
-    if sum(layout) != config.model.num_layers or any(count < 1 for count in layout):
+    if sum(layout) != config.model.num_layers or any(n < 1 for n in layout):
         raise ValueError(
             "pipeline_layout must contain positive layer counts summing to num_layers"
         )
-    device = setup_distributed(config.device, len(layout))
+    chunks = config.distributed.virtual_pipeline_size
+    if len(layout) % chunks:
+        raise ValueError(
+            "pipeline_layout must specify one chunk per rank for every VPP round"
+        )
+    pp = len(layout) // chunks
+    device = setup_distributed(config.device, pp)
     try:
         run_experiment(config_path, config, device)
     finally:
@@ -59,19 +65,9 @@ def main(argv=None):
 
 
 def run_experiment(config_path, config, device):
-    if config.training.recompute not in ("none", "full", "selective"):
-        raise ValueError("training.recompute must be none, full or selective")
-    if set(config.training.recompute_modules) - {"attention", "norm", "mlp_act", "mlp"}:
-        raise ValueError("recompute_modules supports attention, norm, mlp_act and mlp")
     local_batch = config.data.micro_batch_size * data_parallel_size()
-    if (
-        local_batch <= 0
-        or config.data.global_batch_size <= 0
-        or config.data.global_batch_size % local_batch
-    ):
-        raise ValueError(
-            "GBS must be a positive multiple of per-rank MBS * DP world size"
-        )
+    if config.data.global_batch_size % local_batch:
+        raise ValueError("GBS must be a multiple of per-rank MBS * DP world size")
     data_root = Path(config.data.root)
     tokenizer_path = data_root / "tokenizers/gpt2/tokenizer.json"
     tokenizer = Tokenizer.from_file(str(tokenizer_path))
@@ -99,7 +95,11 @@ def run_experiment(config_path, config, device):
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
     if pipeline_size() > 1:
         model = PipelineStage(
-            model, pipeline_rank(), config.distributed.pipeline_layout
+            model,
+            pipeline_rank(),
+            config.distributed.pipeline_layout,
+            config.distributed.virtual_pipeline_size,
+            config.distributed.overlap_p2p,
         )
     model = model.to(device)
     optimizer = torch.optim.AdamW(

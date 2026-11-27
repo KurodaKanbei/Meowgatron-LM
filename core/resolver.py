@@ -5,16 +5,7 @@ from pathlib import Path
 
 from omegaconf import OmegaConf
 
-from core.config import (
-    CheckpointConfig,
-    DataConfig,
-    DistributedConfig,
-    ExperimentConfig,
-    ModelConfig,
-    OptimizerConfig,
-    TensorBoardConfig,
-    TrainConfig,
-)
+from core.config import ExperimentConfig
 
 OmegaConf.register_resolver("meow.mul", lambda left, right: left * right)
 
@@ -22,22 +13,17 @@ OmegaConf.register_resolver("meow.mul", lambda left, right: left * right)
 def load_config(path: str | Path, overrides=()) -> ExperimentConfig:
     path = Path(path).expanduser().resolve()
     merged = OmegaConf.merge(
-        OmegaConf.create(asdict(ExperimentConfig())),
+        OmegaConf.structured(ExperimentConfig),
         OmegaConf.load(path),
         OmegaConf.from_dotlist(list(overrides)),
     )
-    values = OmegaConf.to_container(merged, resolve=True)
-    for section, factory in (
-        ("data", DataConfig),
-        ("model", ModelConfig),
-        ("optimizer", OptimizerConfig),
-        ("training", TrainConfig),
-        ("distributed", DistributedConfig),
-        ("checkpoint", CheckpointConfig),
-        ("tensorboard", TensorBoardConfig),
-    ):
-        values[section] = factory(**values[section])
-    config = ExperimentConfig(**values)
+    config = OmegaConf.to_object(merged)
+    if config.training.recompute not in ("none", "full", "selective"):
+        raise ValueError("training.recompute must be none, full or selective")
+    if set(config.training.recompute_modules) - {"attention", "norm", "mlp_act", "mlp"}:
+        raise ValueError(
+            "training.recompute_modules supports attention, norm, mlp_act and mlp"
+        )
 
     def absolute_path(value):
         return str((path.parent / Path(value).expanduser()).resolve())

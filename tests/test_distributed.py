@@ -16,6 +16,7 @@ MODEL = ModelConfig(
     vocab_size=8,
     hidden_size=256,
     num_heads=4,
+    head_dim=64,
     mlp_hidden_size=1024,
     max_seq_len=8,
     num_layers=12,

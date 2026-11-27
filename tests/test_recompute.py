@@ -7,6 +7,24 @@ from torch.nn import functional as F
 from core.config import ModelConfig
 from core.distributed import GradientBucket
 from core.model import Meow, TransformerBlock
+from core.resolver import load_config
+
+
+@pytest.mark.parametrize(
+    "overrides,field",
+    [
+        (["training.recompute=selectiv"], "training.recompute"),
+        (
+            ["training.recompute=selective", "training.recompute_modules=[atention]"],
+            "training.recompute_modules",
+        ),
+    ],
+)
+def test_recompute_config_rejects_unknown_options(tmp_path, overrides, field):
+    config_path = tmp_path / "meow.yaml"
+    config_path.write_text("model:\n  head_dim: 32\n")
+    with pytest.raises(ValueError, match=field):
+        load_config(config_path, overrides)
 
 
 @pytest.mark.parametrize(
@@ -27,6 +45,7 @@ def test_recompute_matches_forward_and_gradients(recompute, modules):
         vocab_size=32,
         hidden_size=16,
         num_heads=4,
+        head_dim=4,
         mlp_hidden_size=64,
         max_seq_len=8,
         num_layers=2,
@@ -65,7 +84,7 @@ def test_recompute_matches_forward_and_gradients(recompute, modules):
 
 def test_recompute_reduces_saved_activations():
     config = ModelConfig(
-        hidden_size=32, num_heads=4, mlp_hidden_size=128, max_seq_len=64
+        hidden_size=32, num_heads=4, head_dim=8, mlp_hidden_size=128, max_seq_len=64
     )
     saved_bytes = {}
     for name, recompute, modules in (

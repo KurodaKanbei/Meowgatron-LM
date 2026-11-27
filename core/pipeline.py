@@ -1,7 +1,8 @@
-"""Contiguous pipeline stages and a non-interleaved 1F1B schedule."""
+"""Model chunks and forward/backward execution for PP and VPP."""
 
 from collections import deque
 from contextlib import nullcontext
+from itertools import accumulate
 
 import torch
 import torch.distributed as dist
@@ -17,15 +18,22 @@ from core.distributed import (
     pipeline_size,
     unwrap_model,
 )
+from core.virtual_pipeline import run_vpp
 
 
 class PipelineStage(nn.Module):
-    def __init__(self, model, stage_index, layout):
+    def __init__(self, model, stage_index, layout, chunks=1, overlap_p2p=False):
         super().__init__()
         self.is_first = stage_index == 0
-        self.is_last = stage_index == len(layout) - 1
+        pp = len(layout) // chunks
+        self.is_last = stage_index == pp - 1
         self.hidden_size = model.token_embedding.embedding_dim
-        first_layer = sum(layout[:stage_index])
+        self.overlap_p2p = overlap_p2p
+        boundaries = list(accumulate(layout, initial=0))
+        self.chunk_layers = [
+            range(boundaries[i], boundaries[i + 1])
+            for i in range(stage_index, len(layout), pp)
+        ]
         if self.is_first:
             self.token_embedding = model.token_embedding
             self.position_embedding = model.position_embedding
@@ -33,7 +41,8 @@ class PipelineStage(nn.Module):
         self.layers = nn.ModuleDict(
             {
                 str(index): model.layers[index]
-                for index in range(first_layer, first_layer + layout[stage_index])
+                for indices in self.chunk_layers
+                for index in indices
             }
         )
         if self.is_last:
@@ -48,13 +57,13 @@ class PipelineStage(nn.Module):
             return self.lm_head.weight
         return None
 
-    def forward(self, hidden):
-        if self.is_first:
+    def forward(self, hidden, chunk=0):
+        if self.is_first and chunk == 0:
             positions = torch.arange(hidden.size(1), device=hidden.device)
             hidden = self.token_embedding(hidden) + self.position_embedding(positions)
-        for layer in self.layers.values():
-            hidden = layer(hidden)
-        if self.is_last:
+        for index in self.chunk_layers[chunk]:
+            hidden = self.layers[str(index)](hidden)
+        if self.is_last and chunk == len(self.chunk_layers) - 1:
             hidden = self.lm_head(self.final_norm(hidden))
         return hidden
 
@@ -73,7 +82,8 @@ def pipeline_step(model, microbatches, device, precision):
     ranks = pipeline_ranks()
     count = len(microbatches)
     shape = (*microbatches[0][0].shape, stage.hidden_size)
-    pending = deque()
+    chunks = len(stage.chunk_layers)
+    pending = [deque() for _ in range(chunks)]
     step_loss = torch.zeros((), device=device)
 
     def communicate(send=None, receive=False, forward=True):
@@ -96,10 +106,10 @@ def pipeline_step(model, microbatches, device, precision):
                 work.wait()
         return incoming
 
-    def forward(microbatch, hidden):
+    def forward(microbatch, hidden, chunk=0):
         nonlocal step_loss
         inputs, targets = microbatches[microbatch]
-        if stage.is_first:
+        if stage.is_first and chunk == 0:
             hidden = inputs.to(device)
         else:
             hidden.requires_grad_()
@@ -108,17 +118,17 @@ def pipeline_step(model, microbatches, device, precision):
             dtype=torch.bfloat16,
             enabled=precision == "bf16",
         ):
-            output = model(hidden)
-        if stage.is_last:
+            output = model(hidden, chunk)
+        if stage.is_last and chunk == chunks - 1:
             targets = targets.to(device)
             loss = F.cross_entropy(output.float().flatten(0, 1), targets.flatten())
             step_loss += loss.detach()
             output = loss / count
-        pending.append((hidden, output))
+        pending[chunk].append((hidden, output))
         return output
 
-    def backward(microbatch, gradient):
-        hidden, output = pending.popleft()
+    def backward(microbatch, gradient, chunk=0):
+        hidden, output = pending[chunk].popleft()
         context = (
             model.no_sync()
             if isinstance(model, DataParallel) and microbatch < count - 1
@@ -126,7 +136,22 @@ def pipeline_step(model, microbatches, device, precision):
         )
         with context:
             torch.autograd.backward(output, gradient)
-        return None if stage.is_first else hidden.grad
+        return None if stage.is_first and chunk == 0 else hidden.grad
+
+    if chunks > 1:
+        run_vpp(
+            forward,
+            backward,
+            ranks,
+            pipeline_group(),
+            index,
+            chunks,
+            count,
+            shape,
+            device,
+            stage.overlap_p2p,
+        )
+        return step_loss
 
     warmup = min(pipeline_size() - index - 1, count)
     for microbatch in range(warmup):

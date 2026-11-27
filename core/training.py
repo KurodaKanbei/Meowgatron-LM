@@ -74,8 +74,6 @@ def train(
     checkpoint_interval=None,
     progress=None,
 ):
-    if checkpoint_interval is not None and checkpoint_interval < 1:
-        raise ValueError("checkpoint.interval must be positive or null")
     progress = (
         dict(progress) if progress is not None else {"steps": 0, "tokens_seen": 0}
     )

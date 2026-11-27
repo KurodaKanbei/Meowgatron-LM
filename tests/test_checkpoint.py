@@ -50,6 +50,7 @@ model:
   vocab_size: 8
   hidden_size: 256
   num_heads: 4
+  head_dim: 64
   mlp_hidden_size: 1024
   max_seq_len: 8
   num_layers: 12
@@ -65,15 +66,14 @@ tensorboard:
 
 
 def run_entry(
-    config, output, dp, layout, recompute="none", max_steps="null", resume=None
+    config, output, world, layout, recompute="none", max_steps="null", resume=None
 ):
-    pp = len(layout)
     command = [sys.executable, "-m"]
-    if dp * pp > 1:
+    if world > 1:
         command += [
             "torch.distributed.run",
             "--standalone",
-            f"--nproc_per_node={dp * pp}",
+            f"--nproc_per_node={world}",
             "--module",
         ]
     command += [
@@ -107,19 +107,35 @@ def run_entry(
 
 
 @pytest.mark.parametrize(
-    "dp,layout,recompute",
-    [(1, [12], "none"), (2, [12], "none"), (2, [5, 7], "selective")],
+    "dp,layout,recompute,chunks",
+    [
+        (1, [12], "none", 1),
+        (2, [12], "none", 1),
+        (2, [5, 7], "selective", 1),
+        (2, [2, 3, 4, 3], "selective", 2),
+    ],
 )
 def test_new_process_resume_matches_uninterrupted_training(
-    tmp_path, dp, layout, recompute
+    tmp_path, dp, layout, recompute, chunks
 ):
-    pp = len(layout)
+    pp = len(layout) // chunks
+    world = pp * dp
     config = make_experiment(tmp_path)
-    full = run_entry(config, tmp_path / "full", dp, layout, recompute)
-    first = run_entry(config, tmp_path / "first", dp, layout, recompute, max_steps=1)
+    if chunks > 1:
+        with config.open("a") as out:
+            out.write(
+                f"distributed:\n  virtual_pipeline_size: {chunks}\n  overlap_p2p: true\n"
+            )
+    full = run_entry(config, tmp_path / "full", world, layout, recompute)
+    first = run_entry(config, tmp_path / "first", world, layout, recompute, max_steps=1)
     checkpoint = "checkpoint" if pp > 1 else "checkpoint.pt"
     resumed = run_entry(
-        config, tmp_path / "resumed", dp, layout, recompute, resume=first / checkpoint
+        config,
+        tmp_path / "resumed",
+        world,
+        layout,
+        recompute,
+        resume=first / checkpoint,
     )
     files = (
         [f"checkpoint/step-3/stage-{stage}.pt" for stage in range(pp)]

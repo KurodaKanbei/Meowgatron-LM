@@ -14,9 +14,10 @@ class SelfAttention(nn.Module):
         super().__init__()
         self.recompute = recompute
         self.num_heads = config.num_heads
-        self.head_dim = config.hidden_size // config.num_heads
-        self.qkv = nn.Linear(config.hidden_size, 3 * config.hidden_size, bias=False)
-        self.proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
+        self.head_dim = config.head_dim
+        width = self.num_heads * self.head_dim
+        self.qkv = nn.Linear(config.hidden_size, 3 * width, bias=False)
+        self.proj = nn.Linear(width, config.hidden_size, bias=False)
         self.register_buffer(
             "causal_mask",
             torch.ones(config.max_seq_len, config.max_seq_len, dtype=torch.bool).tril(),
@@ -28,7 +29,6 @@ class SelfAttention(nn.Module):
 
     def _forward_qkv(self, qkv):
         batch, length, _ = qkv.shape
-        width = self.num_heads * self.head_dim
         qkv = qkv.reshape(batch, length, 3, self.num_heads, self.head_dim)
         query, key, value = qkv.permute(2, 0, 3, 1, 4).unbind(0)
 
@@ -43,7 +43,7 @@ class SelfAttention(nn.Module):
             )
         else:
             context = self._attention(query, key, value)
-        return self.proj(context.transpose(1, 2).reshape(batch, length, width))
+        return self.proj(context.transpose(1, 2).flatten(2))
 
     def _attention(self, query, key, value):
         length = query.size(-2)

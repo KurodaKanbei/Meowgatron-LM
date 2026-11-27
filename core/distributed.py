@@ -147,7 +147,7 @@ def embedding_group():
 def setup_parallel(size):
     global _data_parallel_group, _pipeline_group, _embedding_group
     global _pipeline_ranks, _pipeline_size
-    if size < 1 or world_size() % size:
+    if world_size() % size:
         raise ValueError("World size must be a multiple of pipeline_size")
     _pipeline_size = size
     _data_parallel_group = _pipeline_group = _embedding_group = None

@@ -12,6 +12,7 @@ model:
   vocab_size: 50257
   hidden_size: 1280
   num_heads: 32
+  head_dim: 64
   mlp_hidden_size: ${meow.mul:4,${model.hidden_size}}
   max_seq_len: 512
   num_layers: 16
@@ -24,12 +25,15 @@ training:
   max_steps: null
   precision: bf16
   log_interval: 100
-  recompute: none
+  recompute: selective
   # selective 区域：attention、norm、mlp_act、mlp；mlp 包含 mlp_act。
-  recompute_modules: [attention, mlp_act]
+  recompute_modules: [attention]
 
 distributed:
-  pipeline_layout: ["${model.num_layers}"]
+  # 按模型前向顺序，每个数是一个 chunk 的层数。
+  pipeline_layout: [2, 2, 2, 2, 2, 2, 2, 2]
+  virtual_pipeline_size: 2
+  overlap_p2p: true
 
 checkpoint:
   interval: 1000

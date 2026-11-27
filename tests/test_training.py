@@ -45,6 +45,7 @@ def small_model():
             vocab_size=8,
             hidden_size=24,
             num_heads=2,
+            head_dim=12,
             mlp_hidden_size=48,
             max_seq_len=8,
             num_layers=2,
