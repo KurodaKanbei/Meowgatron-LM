@@ -46,6 +46,15 @@ def _rank_order(rank, pp, chunks, batches):
     )
 
 
+def _ready(action, done, stages):
+    forward, stage, batch = action
+    if forward:
+        return stage == 0 or Action(True, stage - 1, batch) in done
+    return Action(True, stage, batch) in done and (
+        stage == stages - 1 or Action(False, stage + 1, batch) in done
+    )
+
+
 @lru_cache(maxsize=16)
 def schedule(pp, chunks, batches):
     """Group independent compute actions into columns, one action per rank."""
@@ -56,18 +65,9 @@ def schedule(pp, chunks, batches):
         column = []
         for order in orders:
             action = order[0] if order else None
-            if action is not None:
-                fwd, stage, batch = action
-                if fwd:
-                    ready = stage == 0 or Action(True, stage - 1, batch) in done
-                else:
-                    ready = Action(True, stage, batch) in done and (
-                        stage == pp * chunks - 1
-                        or Action(False, stage + 1, batch) in done
-                    )
-                if ready:
-                    column.append(order.popleft())
-                    continue
+            if action is not None and _ready(action, done, pp * chunks):
+                column.append(order.popleft())
+                continue
             column.append(None)
         if not any(column):
             raise RuntimeError("unsatisfied VPP schedule dependencies")
@@ -76,12 +76,73 @@ def schedule(pp, chunks, batches):
     return tuple(columns)
 
 
+def _vocab_schedule(pp, chunks, batches):
+    """Schedule all-rank heads with decoder work, using F:B = 1:2."""
+    orders = [_rank_order(rank, pp, chunks, batches) for rank in range(pp)]
+    active = [None] * pp
+    finish = [0] * pp
+    done = set()
+    columns = []
+    time = 0
+    pending_loss = None
+    stages = pp * chunks
+    while any(orders) or any(active):
+        for rank, action in enumerate(active):
+            if action is not None and finish[rank] == time:
+                done.add(action)
+                active[rank] = None
+                if action.forward and action.stage == stages - 1:
+                    pending_loss = action.batch
+
+        if pending_loss is not None and not any(active):
+            columns.append((None, pending_loss))
+            pending_loss = None
+            continue
+
+        column = [None] * pp
+        if pending_loss is None:
+            # Pick the last rank first, reserving its next head ahead of an
+            # independent backward that would occupy another head participant.
+            for rank in reversed(range(pp)):
+                if active[rank] is not None or not orders[rank]:
+                    continue
+                action = orders[rank][0]
+                if not _ready(action, done, stages):
+                    continue
+                last = active[-1]
+                if last is not None and last.forward != action.forward:
+                    continue
+                column[rank] = active[rank] = orders[rank].popleft()
+                finish[rank] = time + (1 if action.forward else 2)
+        if any(column):
+            columns.append((tuple(column), None))
+        if not any(active):
+            if any(orders):
+                raise RuntimeError(
+                    "unsatisfied vocabulary-parallel schedule dependencies"
+                )
+            break
+        time = min(
+            finish[rank] for rank, action in enumerate(active) if action is not None
+        )
+    return tuple(columns)
+
+
 @lru_cache(maxsize=16)
-def communication_schedule(pp, chunks, batches, overlap):
+def communication_schedule(pp, chunks, batches, overlap, vocab_parallel=False):
     """Interleave compute and exchanges; split activations and gradients for overlap."""
     operations = [[] for _ in range(pp)]
     directions = ((True,), (False,)) if overlap else ((True, False),)
-    for column in schedule(pp, chunks, batches):
+    columns = (
+        _vocab_schedule(pp, chunks, batches)
+        if vocab_parallel
+        else ((column, None) for column in schedule(pp, chunks, batches))
+    )
+    for column, loss_batch in columns:
+        if loss_batch is not None:
+            for rank in range(pp):
+                operations[rank].append(("loss", loss_batch))
+            continue
         # With overlap, post activation receives before independent backward work.
         for phase in directions:
             transfers = [[] for _ in range(pp)]
@@ -100,18 +161,31 @@ def communication_schedule(pp, chunks, batches, overlap):
 
 
 def run_vpp(
-    forward, backward, pp_ranks, group, rank, chunks, batches, shape, device, overlap
+    forward,
+    backward,
+    pp_ranks,
+    group,
+    rank,
+    chunks,
+    batches,
+    shape,
+    device,
+    overlap,
+    loss=None,
 ):
     pp = len(pp_ranks)
     received = {}
     sends = deque()
     output = None
-    for operation, payload in communication_schedule(pp, chunks, batches, overlap)[
-        rank
-    ]:
+    for operation, payload in communication_schedule(
+        pp, chunks, batches, overlap, loss is not None
+    )[rank]:
         # Keep send storage alive until the backend has finished reading it.
         while sends and all(work.is_completed() for work in sends[0][1]):
             sends.popleft()
+        if operation == "loss":
+            loss(payload)
+            continue
         if operation == "compute":
             action = payload
             incoming = None

@@ -1,12 +1,12 @@
-# FineWeb-Edu 10BT，GBS 256；DP = 总进程数 / PP。
+# FineWeb-Edu 10BT，GBS 512；DP = 总进程数 / PP。
 device: ${oc.env:MEOWGATRON_DEVICE,npu:0}
 seed: 42
 output_root: ../runs/meow
 
 data:
   root: ${oc.env:MEOWGATRON_DATA_ROOT,../data}
-  micro_batch_size: 32
-  global_batch_size: 256
+  micro_batch_size: 64
+  global_batch_size: 512
 
 model:
   vocab_size: 50257
@@ -25,6 +25,7 @@ training:
   max_steps: null
   precision: bf16
   log_interval: 100
+  max_grad_norm: 1.0
   recompute: selective
   # selective 区域：attention、norm、mlp_act、mlp；mlp 包含 mlp_act。
   recompute_modules: [attention]
@@ -34,6 +35,7 @@ distributed:
   pipeline_layout: [2, 2, 2, 2, 2, 2, 2, 2]
   virtual_pipeline_size: 2
   overlap_p2p: true
+  vocab_parallel: true
 
 checkpoint:
   interval: 1000

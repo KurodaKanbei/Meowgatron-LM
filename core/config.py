@@ -21,6 +21,7 @@ class TrainConfig:
     max_steps: int | None = 100
     precision: str = "fp32"
     log_interval: int = 10
+    max_grad_norm: float = 1.0
     recompute: str = "none"
     recompute_modules: list[str] = field(
         default_factory=lambda: ["attention", "mlp_act"]
@@ -32,6 +33,7 @@ class DistributedConfig:
     pipeline_layout: list[int] = field(default_factory=lambda: [1])
     virtual_pipeline_size: int = 1
     overlap_p2p: bool = False
+    vocab_parallel: bool = False
 
 
 @dataclass(frozen=True)

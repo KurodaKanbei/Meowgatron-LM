@@ -28,7 +28,7 @@ python -m pip install -e '.[npu]'
 export MEOWGATRON_DATA_ROOT=/path/to/meowgatron-data
 ```
 
-在 YAML 中设置 `device`，NVIDIA GPU 使用 `cuda:0`，Ascend NPU 使用 `npu:0`。默认八卡运行 PP4 × DP2，每卡两个 chunk，开启 P2P overlap。
+在 YAML 中设置 `device`，NVIDIA GPU 使用 `cuda:0`，Ascend NPU 使用 `npu:0`。默认八卡运行 PP4 × DP2，每卡两个 chunk，开启 P2P overlap，并将输出词表分到同一条流水线的四张卡。
 
 ```bash
 torchrun --standalone --nproc_per_node=8 -m examples.meow --config configs/meow.yaml
@@ -39,14 +39,15 @@ torchrun --standalone --nproc_per_node=8 -m examples.meow --config configs/meow.
 ```bash
 python -m examples.meow --config configs/meow.yaml \
   'distributed.pipeline_layout=[16]' \
-  distributed.virtual_pipeline_size=1 distributed.overlap_p2p=false
+  distributed.virtual_pipeline_size=1 distributed.overlap_p2p=false \
+  distributed.vocab_parallel=false
 ```
 
 各进程按 `LOCAL_RANK` 绑定设备。
 `global_batch_size = micro_batch_size × DP × 梯度累积次数`。
 
 `pipeline_layout` 按前向顺序填写每个 chunk 的层数，`virtual_pipeline_size` 指定每卡的 chunk 数。
-普通 PP4 设置为 `pipeline_layout: [4, 4, 4, 4]`、`virtual_pipeline_size: 1` 和 `overlap_p2p: false`。
+普通 PP4 设置为 `pipeline_layout: [4, 4, 4, 4]`、`virtual_pipeline_size: 1`、`overlap_p2p: false` 和 `vocab_parallel: false`。
 
 `recompute` 可选 `none`、逐层重算的 `full`，
 或通过 `recompute_modules` 选择区域的 `selective`。可选 `attention`（attention core）、
@@ -62,7 +63,7 @@ checkpoint:
 ```
 
 `interval` 按参数更新次数计数，设为 `null` 时仅在正常结束时保存；从头训练将 `resume` 设为 `null`。
-PP 训练的 `resume` 指向 `checkpoint/` 目录，单卡或纯 DP 训练指向 `checkpoint.pt` 文件。
+每次保存都保留历史 checkpoint。PP 训练的 `resume` 指向 `checkpoint/` 时恢复最新一步，也可指定 `checkpoint/step-N/` 恢复历史步；单卡或纯 DP 对应 `checkpoint.pt` 和 `checkpoint-step-N.pt`。
 恢复会新建输出目录，日志的 step 和累计 token 数接续原值。
 `training.max_steps` 是累计更新终点，设为 `null` 时训练到数据耗尽。
 数据分配与读取位置的恢复见[数据准备](docs/data.md#样本语义)。

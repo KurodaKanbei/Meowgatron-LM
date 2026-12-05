@@ -107,16 +107,24 @@ def run_entry(
 
 
 @pytest.mark.parametrize(
-    "dp,layout,recompute,chunks",
+    "dp,layout,recompute,chunks,vocab",
     [
-        (1, [12], "none", 1),
-        (2, [12], "none", 1),
-        (2, [5, 7], "selective", 1),
-        (2, [2, 3, 4, 3], "selective", 2),
+        (1, [12], "none", 1, False),
+        (2, [12], "none", 1, False),
+        (2, [5, 7], "selective", 1, False),
+        (2, [2, 3, 4, 3], "selective", 2, False),
+        pytest.param(
+            2,
+            [2, 3, 4, 3],
+            "selective",
+            2,
+            True,
+            id="vocab-vpp-dp-overlap",
+        ),
     ],
 )
 def test_new_process_resume_matches_uninterrupted_training(
-    tmp_path, dp, layout, recompute, chunks
+    tmp_path, dp, layout, recompute, chunks, vocab
 ):
     pp = len(layout) // chunks
     world = pp * dp
@@ -125,29 +133,40 @@ def test_new_process_resume_matches_uninterrupted_training(
         with config.open("a") as out:
             out.write(
                 f"distributed:\n  virtual_pipeline_size: {chunks}\n  overlap_p2p: true\n"
+                f"  vocab_parallel: {str(vocab).lower()}\n"
             )
     full = run_entry(config, tmp_path / "full", world, layout, recompute)
-    first = run_entry(config, tmp_path / "first", world, layout, recompute, max_steps=1)
     checkpoint = "checkpoint" if pp > 1 else "checkpoint.pt"
-    resumed = run_entry(
-        config,
-        tmp_path / "resumed",
-        world,
-        layout,
-        recompute,
-        resume=first / checkpoint,
-    )
+    for step in (2, 3):
+        files = (
+            [f"checkpoint/step-{step}/stage-{stage}.pt" for stage in range(pp)]
+            if pp > 1
+            else [f"checkpoint-step-{step}.pt"]
+        )
+        for name in files:
+            saved = torch.load(full / name, weights_only=True)
+            assert saved["progress"] == {"steps": step, "tokens_seen": step * 8 * 8}
+    previous = "checkpoint/step-2" if pp > 1 else "checkpoint-step-2.pt"
     files = (
         [f"checkpoint/step-3/stage-{stage}.pt" for stage in range(pp)]
         if pp > 1
-        else [checkpoint]
+        else ["checkpoint-step-3.pt"]
     )
-    for name in files:
-        expected = torch.load(full / name, weights_only=True)
-        actual = torch.load(resumed / name, weights_only=True)
-        for key in ("model", "optimizer"):
-            torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
-        for key in ("progress", "data"):
-            assert actual[key] == expected[key]
-        assert actual["progress"] == {"steps": 3, "tokens_seen": 3 * 8 * 8}
-        assert len(actual["data"]) == dp
+    for source in (previous, checkpoint):
+        resumed = run_entry(
+            config,
+            tmp_path / f"resumed-{Path(source).name}",
+            world,
+            layout,
+            recompute,
+            resume=full / source,
+        )
+        for name in files:
+            expected = torch.load(full / name, weights_only=True)
+            actual = torch.load(resumed / name, weights_only=True)
+            for key in ("model", "optimizer"):
+                torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
+            for key in ("progress", "data"):
+                assert actual[key] == expected[key]
+            assert actual["progress"] == {"steps": 3, "tokens_seen": 3 * 8 * 8}
+            assert len(actual["data"]) == dp

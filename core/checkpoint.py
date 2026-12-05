@@ -1,6 +1,5 @@
 """Save an optimizer-update boundary and restore its next input on every rank."""
 
-import shutil
 from pathlib import Path
 
 import torch
@@ -21,10 +20,14 @@ from core.distributed import (
 def _checkpoint_file(path, step=None):
     path = Path(path)
     if pipeline_size() == 1:
+        if step is not None:
+            return path.with_name(f"{path.stem}-step-{step}{path.suffix}")
         return path
-    if step is None:
+    if step is None and (path / "latest").is_file():
         step = int((path / "latest").read_text())
-    return path / f"step-{step}" / f"stage-{pipeline_rank()}.pt"
+    if step is not None:
+        path = path / f"step-{step}"
+    return path / f"stage-{pipeline_rank()}.pt"
 
 
 def save_checkpoint(path, model, optimizer, dataset, progress):
@@ -49,17 +52,18 @@ def save_checkpoint(path, model, optimizer, dataset, progress):
             temporary_path,
         )
         temporary_path.replace(path)
+        if pipeline_size() == 1:
+            latest = root.with_suffix(".tmp")
+            latest.hardlink_to(path)
+            latest.replace(root)
     if world_size() > 1:
         dist.barrier()
     if pipeline_size() > 1:
         if rank() == 0:
             latest = root / "latest"
-            previous = int(latest.read_text()) if latest.exists() else None
             temporary = root / "latest.tmp"
             temporary.write_text(str(progress["steps"]))
             temporary.replace(latest)
-            if previous is not None and previous != progress["steps"]:
-                shutil.rmtree(root / f"step-{previous}")
         dist.barrier()
 
 

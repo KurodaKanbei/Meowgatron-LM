@@ -13,6 +13,8 @@ from core.device import setup_device
 _data_parallel_group = None
 _pipeline_group = None
 _embedding_group = None
+_vocab_group = None
+_vocab_weight_groups = []
 _pipeline_ranks = []
 _pipeline_size = 1
 
@@ -144,13 +146,24 @@ def embedding_group():
     return _embedding_group
 
 
-def setup_parallel(size):
+def vocab_group():
+    return _vocab_group
+
+
+def vocab_weight_groups():
+    return _vocab_weight_groups
+
+
+def setup_parallel(size, vocab_parallel=False):
     global _data_parallel_group, _pipeline_group, _embedding_group
+    global _vocab_group, _vocab_weight_groups
     global _pipeline_ranks, _pipeline_size
     if world_size() % size:
         raise ValueError("World size must be a multiple of pipeline_size")
     _pipeline_size = size
     _data_parallel_group = _pipeline_group = _embedding_group = None
+    _vocab_group = None
+    _vocab_weight_groups = []
     _pipeline_ranks = [rank()]
     if size == 1:
         return
@@ -162,17 +175,26 @@ def setup_parallel(size):
     for start in range(0, world_size(), size):
         ranks = list(range(start, start + size))
         group = dist.new_group(ranks)
-        shared_group = dist.new_group([ranks[0], ranks[-1]])
         if rank() in ranks:
             _pipeline_group = group
             _pipeline_ranks = ranks
-        if rank() in (ranks[0], ranks[-1]):
-            _embedding_group = shared_group
+        if vocab_parallel:
+            head_group = dist.new_group(ranks)
+            if rank() in ranks:
+                _vocab_group = head_group
+            for peer in range(1, size):
+                shared_group = dist.new_group([ranks[0], ranks[peer]])
+                if rank() in (ranks[0], ranks[peer]):
+                    _vocab_weight_groups.append((peer, shared_group))
+        else:
+            shared_group = dist.new_group([ranks[0], ranks[-1]])
+            if rank() in (ranks[0], ranks[-1]):
+                _embedding_group = shared_group
     # Initialize the communicator before pairwise P2P operations use it.
     dist.barrier(group=_pipeline_group)
 
 
-def setup_distributed(name, pipeline_size=1):
+def setup_distributed(name, pipeline_size=1, vocab_parallel=False):
     kind = name.split(":", 1)[0]
     if "LOCAL_RANK" in os.environ and kind != "cpu":
         name = f"{kind}:{os.environ['LOCAL_RANK']}"
@@ -181,7 +203,7 @@ def setup_distributed(name, pipeline_size=1):
         dist.init_process_group(
             backend={"cpu": "gloo", "cuda": "nccl", "npu": "hccl"}[kind]
         )
-    setup_parallel(pipeline_size)
+    setup_parallel(pipeline_size, vocab_parallel)
     return device
 
 

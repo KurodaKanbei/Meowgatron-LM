@@ -68,7 +68,7 @@ def gradient_worker(rank, rendezvous, output):
                 dp,
                 [(inputs[:2], targets[:2]), (inputs[2:], targets[2:])] * 2,
                 optimizer,
-                TrainConfig(max_steps=2),
+                TrainConfig(max_steps=2, max_grad_norm=0),
                 torch.device("cpu"),
                 gradient_accumulation_steps=2,
             )

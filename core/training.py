@@ -48,18 +48,17 @@ def _native_step(model, microbatches, device, precision):
 
 
 def _gradient_norm(model):
-    # Count the shared embedding once across the first and last stages.
+    # Rank zero owns the complete embedding; other vocabulary weights are replicas.
+    stage = unwrap_model(model)
     duplicate = (
-        unwrap_model(model).shared_weight
-        if pipeline_size() > 1 and pipeline_rank() == pipeline_size() - 1
-        else None
+        stage.shared_weight if pipeline_size() > 1 and pipeline_rank() != 0 else None
     )
     squared = torch.stack(
         [p.grad.norm().square() for p in model.parameters() if p is not duplicate]
     ).sum()
     if pipeline_size() > 1:
         dist.all_reduce(squared, group=pipeline_group())
-    return squared.sqrt().item()
+    return squared.sqrt()
 
 
 def train(
@@ -121,6 +120,11 @@ def train(
             model.finish_grad_sync()
         if pipeline_size() > 1:
             sync_shared_gradients(model)
+        grad_norm = None
+        if config.max_grad_norm > 0:
+            grad_norm = _gradient_norm(model)
+            coefficient = (config.max_grad_norm / (grad_norm + 1e-6)).clamp(max=1.0)
+            torch._foreach_mul_([p.grad for p in model.parameters()], coefficient)
         optimizer.step()
         # Accelerator operations are asynchronous; time completed work.
         synchronize(device)
@@ -158,7 +162,7 @@ def train(
                     f"tokens_per_second={tokens_per_second:.1f}",
                     flush=True,
                 )
-            if pipeline_size() > 1 or writer is not None:
+            if grad_norm is None and (pipeline_size() > 1 or writer is not None):
                 grad_norm = _gradient_norm(model)
             if writer is not None:
                 for name, value in {

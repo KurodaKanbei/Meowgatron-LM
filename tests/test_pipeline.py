@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import Mock
@@ -8,7 +9,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch.nn import functional as F
 
-from core.config import ModelConfig
+from core.config import ModelConfig, TrainConfig
 from core.distributed import (
     data_parallel_rank,
     pipeline_rank,
@@ -17,10 +18,11 @@ from core.distributed import (
 )
 from core.model import Meow
 from core.pipeline import PipelineStage, pipeline_step, sync_shared_gradients
+from core.training import train
 from core.virtual_pipeline import run_vpp, schedule
 
 MODEL = ModelConfig(
-    vocab_size=32,
+    vocab_size=35,
     hidden_size=32,
     num_heads=4,
     head_dim=8,
@@ -112,7 +114,18 @@ def input_batches(dp):
     return (inputs + torch.arange(inputs.size(0))[:, None]) % MODEL.vocab_size
 
 
-def pipeline_worker(rank, layout, dp, recompute, chunks, overlap, rendezvous, output):
+def pipeline_worker(
+    rank,
+    layout,
+    dp,
+    recompute,
+    chunks,
+    overlap,
+    vocab,
+    max_grad_norm,
+    rendezvous,
+    output,
+):
     torch.set_num_threads(1)
     pp = len(layout) // chunks
     dist.init_process_group(
@@ -123,14 +136,19 @@ def pipeline_worker(rank, layout, dp, recompute, chunks, overlap, rendezvous, ou
         timeout=timedelta(seconds=60),
     )
     try:
-        setup_parallel(pp)
+        setup_parallel(pp, vocab)
         torch.manual_seed(31)
         stage = PipelineStage(
-            Meow(MODEL, recompute, recompute_modules=("attention", "norm", "mlp_act")),
+            Meow(
+                replace(MODEL, num_layers=sum(layout)),
+                recompute,
+                recompute_modules=("attention", "norm", "mlp_act"),
+            ),
             pipeline_rank(),
             layout,
             chunks,
             overlap,
+            vocab,
         )
         model = wrap_model(stage)
         optimizer = torch.optim.SGD(model.parameters(), lr=0.03)
@@ -142,28 +160,59 @@ def pipeline_worker(rank, layout, dp, recompute, chunks, overlap, rendezvous, ou
             ].attention_norm.weight.register_post_accumulate_grad_hook(
                 lambda _: events.append("B")
             )
-        for step in range(2):
-            events.clear()
-            inputs = input_batches(dp).roll(step, dims=1)[data_parallel_rank() :: dp]
-            microbatches = [
-                (batch, (batch + 3) % MODEL.vocab_size) for batch in inputs.split(2)
+        grad_norms = []
+        if max_grad_norm > 0:
+            dataloader = [
+                (batch, (batch + 3) % MODEL.vocab_size)
+                for step in range(2)
+                for batch in input_batches(dp)
+                .roll(step, dims=1)[data_parallel_rank() :: dp]
+                .split(2)
             ]
-            if dp > 1:
-                model.zero_grad_buffer()
-            else:
-                optimizer.zero_grad(set_to_none=True)
-            loss = pipeline_step(model, microbatches, torch.device("cpu"), "fp32")
-            if dp > 1:
-                model.finish_grad_sync()
-            sync_shared_gradients(model)
-            optimizer.step()
+            writer = Mock() if rank == 0 else None
+            result = train(
+                model,
+                dataloader,
+                optimizer,
+                TrainConfig(max_steps=2, log_interval=1, max_grad_norm=max_grad_norm),
+                torch.device("cpu"),
+                writer,
+                gradient_accumulation_steps=MICROBATCHES,
+            )
+            loss = torch.tensor(result["final_loss"])
+            if writer is not None:
+                grad_norms = [
+                    call.args[1].item()
+                    for call in writer.add_scalar.call_args_list
+                    if call.args[0] == "train/grad_norm"
+                ]
+        else:
+            for step in range(2):
+                events.clear()
+                inputs = input_batches(dp).roll(step, dims=1)[
+                    data_parallel_rank() :: dp
+                ]
+                microbatches = [
+                    (batch, (batch + 3) % MODEL.vocab_size) for batch in inputs.split(2)
+                ]
+                if dp > 1:
+                    model.zero_grad_buffer()
+                else:
+                    optimizer.zero_grad(set_to_none=True)
+                loss = pipeline_step(model, microbatches, torch.device("cpu"), "fp32")
+                if dp > 1:
+                    model.finish_grad_sync()
+                sync_shared_gradients(model)
+                optimizer.step()
+            loss = loss / MICROBATCHES
         torch.save(
             {
                 "model": stage.state_dict(),
                 "gradients": {
                     name: parameter.grad for name, parameter in stage.named_parameters()
                 },
-                "loss": loss / MICROBATCHES,
+                "loss": loss,
+                "grad_norms": grad_norms,
                 "events": events,
             },
             Path(output) / f"rank{rank}.pt",
@@ -173,17 +222,64 @@ def pipeline_worker(rank, layout, dp, recompute, chunks, overlap, rendezvous, ou
 
 
 @pytest.mark.parametrize(
-    "layout,dp,recompute,chunks,overlap",
+    "layout,dp,recompute,chunks,overlap,vocab,max_grad_norm",
     [
-        ([1, 5], 1, "full", 1, False),
-        ([1, 2, 2, 1], 1, "selective", 1, False),
-        ([1, 5], 2, "none", 1, False),
-        ([1, 2, 2, 1], 2, "selective", 2, True),
-        ([1, 2, 2, 1], 2, "selective", 2, False),
+        ([1, 5], 1, "full", 1, False, False, 0.0),
+        ([1, 2, 2, 1], 1, "selective", 1, False, False, 0.0),
+        ([1, 5], 2, "none", 1, False, False, 0.0),
+        ([1, 2, 2, 1], 2, "selective", 2, True, False, 0.0),
+        ([1, 2, 2, 1], 2, "selective", 2, False, False, 0.0),
+        pytest.param(
+            [1, 2, 2, 1],
+            2,
+            "selective",
+            2,
+            True,
+            True,
+            0.0,
+            id="vocab-vpp-dp-overlap",
+        ),
+        pytest.param(
+            [1, 2, 2, 1],
+            2,
+            "selective",
+            2,
+            False,
+            True,
+            0.0,
+            id="vocab-vpp-dp-synchronous",
+        ),
+        pytest.param(
+            [1, 2, 2, 1],
+            1,
+            "selective",
+            2,
+            True,
+            True,
+            0.0,
+            id="vocab-vpp-single-replica",
+        ),
+        pytest.param(
+            [1] * 8,
+            1,
+            "selective",
+            2,
+            True,
+            True,
+            0.0,
+            id="vocab-pp4-vpp-overlap",
+        ),
+        pytest.param([1, 5], 2, "selective", 1, False, False, 0.25, id="pp2-dp2-clip"),
+        pytest.param(
+            [1, 2, 2, 1], 2, "selective", 2, True, True, 0.25, id="vocab-vpp-dp2-clip"
+        ),
+        pytest.param(
+            [1] * 8, 1, "selective", 2, True, True, 0.25, id="vocab-pp4-vpp-clip"
+        ),
     ],
 )
 def test_pipeline_matches_unpartitioned_updates(
-    tmp_path, monkeypatch, layout, dp, recompute, chunks, overlap
+    tmp_path, monkeypatch, layout, dp, recompute, chunks, overlap, vocab, max_grad_norm
 ):
     monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
     pp = len(layout) // chunks
@@ -195,14 +291,17 @@ def test_pipeline_matches_unpartitioned_updates(
             recompute,
             chunks,
             overlap,
+            vocab,
+            max_grad_norm,
             str(tmp_path / "rendezvous"),
             str(tmp_path),
         ),
         nprocs=pp * dp,
     )
     torch.manual_seed(31)
-    model = Meow(MODEL)
+    model = Meow(replace(MODEL, num_layers=sum(layout)))
     optimizer = torch.optim.SGD(model.parameters(), lr=0.03)
+    reference_norms = []
     for step in range(2):
         optimizer.zero_grad(set_to_none=True)
         losses = []
@@ -217,38 +316,69 @@ def test_pipeline_matches_unpartitioned_updates(
                 (loss / (MICROBATCHES * dp)).backward()
                 local_loss += loss.detach() / MICROBATCHES
             losses.append(local_loss)
+        if max_grad_norm > 0:
+            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+            assert norm.item() > max_grad_norm
+            reference_norms.append(norm.item())
         optimizer.step()
     reference_weights = model.state_dict()
     reference_gradients = {
         name: parameter.grad for name, parameter in model.named_parameters()
     }
+    rank0_embedding = torch.load(tmp_path / "rank0.pt", weights_only=True)["model"][
+        "token_embedding.weight"
+    ]
     for rank in range(pp * dp):
         actual = torch.load(tmp_path / f"rank{rank}.pt", weights_only=True)
+        stage_index = rank % pp
+        vocab_slice = slice(
+            MODEL.vocab_size * stage_index // pp,
+            MODEL.vocab_size * (stage_index + 1) // pp,
+        )
         owners = [i % pp for i, size in enumerate(layout) for _ in range(size)]
         expected_layers = {i for i, owner in enumerate(owners) if owner == rank % pp}
         saved_layers = {
             int(k.split(".")[1]) for k in actual["model"] if k.startswith("layers.")
         }
         assert saved_layers == expected_layers
-        for name, weight in actual["model"].items():
+        if "lm_head.weight" in actual["model"]:
+            expected_shared = rank0_embedding[vocab_slice] if vocab else rank0_embedding
             torch.testing.assert_close(
-                weight, reference_weights[name], rtol=1e-5, atol=1e-6
+                actual["model"]["lm_head.weight"], expected_shared, rtol=0, atol=0
             )
+        for name, weight in actual["model"].items():
+            expected = reference_weights[name]
+            if vocab and name == "lm_head.weight":
+                expected = expected[vocab_slice]
+            torch.testing.assert_close(weight, expected, rtol=1e-5, atol=1e-6)
         for name, gradient in actual["gradients"].items():
+            head_shard = vocab and name == "lm_head.weight"
             if name == "lm_head.weight":
                 name = "token_embedding.weight"
-            torch.testing.assert_close(
-                gradient, reference_gradients[name], rtol=1e-5, atol=1e-6
-            )
-        stage_index = rank % pp
-        if stage_index == pp - 1:
+            expected = reference_gradients[name]
+            if head_shard:
+                expected = expected[vocab_slice]
+            torch.testing.assert_close(gradient, expected, rtol=1e-5, atol=1e-6)
+        if max_grad_norm > 0:
+            torch.testing.assert_close(actual["loss"], sum(losses) / dp)
+            if rank == 0:
+                torch.testing.assert_close(
+                    torch.tensor(actual["grad_norms"]),
+                    torch.tensor(reference_norms),
+                    rtol=1e-5,
+                    atol=1e-6,
+                )
+        elif stage_index == pp - 1:
             torch.testing.assert_close(actual["loss"], losses[rank // pp])
+        else:
+            assert actual["loss"].item() == 0
         outstanding = 0
         peak = 0
         for event in actual["events"]:
             outstanding += 1 if event == "F" else -1
             peak = max(peak, outstanding)
         assert outstanding == 0
-        assert actual["events"].count("F") == chunks * MICROBATCHES
+        expected_steps = 2 if max_grad_norm > 0 else 1
+        assert actual["events"].count("F") == expected_steps * chunks * MICROBATCHES
         if chunks == 1:
             assert peak == min(pp - stage_index, MICROBATCHES)

@@ -1,7 +1,9 @@
 import copy
+from unittest.mock import Mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 import torch
 from tokenizers import Tokenizer, models, pre_tokenizers
 from torch.nn import functional as F
@@ -96,7 +98,7 @@ def test_native_training_learns_a_repeating_token_sequence():
         accumulated,
         [(inputs[:2], targets[:2]), (inputs[2:4], targets[2:4])],
         accumulated_optimizer,
-        TrainConfig(max_steps=1),
+        TrainConfig(max_steps=1, max_grad_norm=0),
         torch.device("cpu"),
         gradient_accumulation_steps=2,
     )
@@ -125,7 +127,7 @@ def test_bf16_uses_fp32_parameters_gradients_and_optimizer_state():
         model,
         [(inputs, targets)] * 2,
         optimizer,
-        TrainConfig(max_steps=1, precision="bf16"),
+        TrainConfig(max_steps=1, precision="bf16", max_grad_norm=0),
         torch.device("cpu"),
     )
     assert result["steps"] == 1
@@ -142,3 +144,40 @@ def test_bf16_uses_fp32_parameters_gradients_and_optimizer_state():
         assert torch.isfinite(parameter.grad).all()
         state = optimizer.state[parameter]
         assert state["exp_avg"].dtype == state["exp_avg_sq"].dtype == torch.float32
+
+
+@pytest.mark.parametrize("max_grad_norm", [0.0, 0.25, 1000.0])
+def test_gradient_clipping_matches_native_adam_update_and_logs_preclip_norm(
+    max_grad_norm,
+):
+    torch.manual_seed(23)
+    reference = small_model()
+    model = copy.deepcopy(reference)
+    inputs = torch.arange(8).repeat(4, 1)
+    targets = (inputs + 1) % 8
+    loss = F.cross_entropy(reference(inputs).flatten(0, 1), targets.flatten())
+    loss.backward()
+    reference_norm = torch.nn.utils.clip_grad_norm_(
+        reference.parameters(), max_grad_norm if max_grad_norm > 0 else float("inf")
+    )
+    reference_optimizer = optimizer_for(reference)
+    reference_optimizer.step()
+
+    writer = Mock()
+    optimizer = optimizer_for(model)
+    train(
+        model,
+        [(inputs[:2], targets[:2]), (inputs[2:], targets[2:])],
+        optimizer,
+        TrainConfig(max_steps=1, max_grad_norm=max_grad_norm),
+        torch.device("cpu"),
+        writer,
+        gradient_accumulation_steps=2,
+    )
+    for actual, expected in zip(
+        model.parameters(), reference.parameters(), strict=True
+    ):
+        torch.testing.assert_close(actual.grad, expected.grad, rtol=1e-5, atol=1e-7)
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-7)
+    logged = {call.args[0]: call.args[1] for call in writer.add_scalar.call_args_list}
+    torch.testing.assert_close(logged["train/grad_norm"], reference_norm)

@@ -56,7 +56,9 @@ def main(argv=None):
             "pipeline_layout must specify one chunk per rank for every VPP round"
         )
     pp = len(layout) // chunks
-    device = setup_distributed(config.device, pp)
+    if config.distributed.vocab_parallel and (pp < 2 or chunks < 2):
+        raise ValueError("vocab_parallel requires multiple PP ranks and VPP chunks")
+    device = setup_distributed(config.device, pp, config.distributed.vocab_parallel)
     try:
         run_experiment(config_path, config, device)
     finally:
@@ -100,6 +102,7 @@ def run_experiment(config_path, config, device):
             config.distributed.pipeline_layout,
             config.distributed.virtual_pipeline_size,
             config.distributed.overlap_p2p,
+            config.distributed.vocab_parallel,
         )
     model = model.to(device)
     optimizer = torch.optim.AdamW(
