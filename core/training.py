@@ -26,8 +26,8 @@ from core.pipeline import pipeline_step, sync_shared_gradients
 def _native_step(model, microbatches, device, precision):
     step_loss = 0.0
     for micro_step, (inputs, targets) in enumerate(microbatches):
-        inputs = inputs.to(device)
-        targets = targets.to(device)
+        inputs = inputs.to(device, non_blocking=True)
+        targets = targets.to(device, non_blocking=True)
         sync_context = (
             model.no_sync()
             if data_parallel_size() > 1 and micro_step < len(microbatches) - 1
@@ -88,12 +88,10 @@ def train(
     interval_steps = 0
     interval_tokens = 0
     last_saved_step = None
-    dataset = dataloader.dataset if checkpoint_path is not None else None
+    dataset = getattr(dataloader, "dataset", None)
     batches = iter(dataloader)
 
     while config.max_steps is None or progress["steps"] < config.max_steps:
-        # No workers/prefetch: this cursor is exactly the completed-update boundary.
-        data_before_step = dataset.state_dict() if dataset is not None else None
         iteration_started = time.perf_counter()
         microbatches = list(islice(batches, gradient_accumulation_steps))
         ready = len(microbatches) == gradient_accumulation_steps
@@ -102,10 +100,6 @@ def train(
             dist.all_reduce(all_ready, op=dist.ReduceOp.MIN)
             ready = bool(all_ready.item())
         if not ready:
-            # Discard an incomplete global batch everywhere, keeping the final
-            # checkpoint at the last update that actually changed parameters.
-            if dataset is not None:
-                dataset.load_state_dict(data_before_step)
             break
         if data_parallel_size() > 1:
             model.zero_grad_buffer()
@@ -115,6 +109,9 @@ def train(
             step_loss = pipeline_step(model, microbatches, device, config.precision)
         else:
             step_loss = _native_step(model, microbatches, device, config.precision)
+        step_samples = (
+            sum(inputs.size(0) for inputs, _ in microbatches) * data_parallel_size()
+        )
         step_tokens = sum(targets.numel() for _, targets in microbatches)
         if data_parallel_size() > 1:
             model.finish_grad_sync()
@@ -126,6 +123,8 @@ def train(
             coefficient = (config.max_grad_norm / (grad_norm + 1e-6)).clamp(max=1.0)
             torch._foreach_mul_([p.grad for p in model.parameters()], coefficient)
         optimizer.step()
+        if hasattr(dataset, "advance"):
+            dataset.advance(step_samples)
         # Accelerator operations are asynchronous; time completed work.
         synchronize(device)
         duration = time.perf_counter() - iteration_started
@@ -185,6 +184,7 @@ def train(
             save_checkpoint(checkpoint_path, model, optimizer, dataset, progress)
             last_saved_step = steps
 
+    del batches
     if checkpoint_path is not None and last_saved_step != progress["steps"]:
         save_checkpoint(checkpoint_path, model, optimizer, dataset, progress)
     synchronize(device)

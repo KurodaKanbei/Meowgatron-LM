@@ -152,7 +152,7 @@ def pipeline_step(model, microbatches, device, precision):
         nonlocal step_loss
         inputs, targets = microbatches[microbatch]
         if stage.is_first and chunk == 0:
-            hidden = inputs.to(device)
+            hidden = inputs.to(device, non_blocking=True)
         else:
             hidden.requires_grad_()
         with torch.autocast(
@@ -165,7 +165,7 @@ def pipeline_step(model, microbatches, device, precision):
             if stage.vocab_parallel:
                 head_inputs[microbatch] = output.detach()
             else:
-                targets = targets.to(device)
+                targets = targets.to(device, non_blocking=True)
                 loss = F.cross_entropy(output.float().flatten(0, 1), targets.flatten())
                 step_loss += loss.detach()
                 output = loss / count
@@ -194,7 +194,7 @@ def pipeline_step(model, microbatches, device, precision):
         )
         dist.broadcast(hidden, src=ranks[-1], group=vocab_group())
         hidden.requires_grad_()
-        targets = microbatches[microbatch][1].to(device)
+        targets = microbatches[microbatch][1].to(device, non_blocking=True)
         context = (
             model.no_sync()
             if data_parallel_size() > 1 and (stage.is_first or microbatch < count - 1)

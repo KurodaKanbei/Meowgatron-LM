@@ -5,11 +5,13 @@ output_root: ../runs/meow
 
 data:
   root: ${oc.env:MEOWGATRON_DATA_ROOT,../data}
+  prefix: fineweb-edu-10bt/tokens
   micro_batch_size: 64
   global_batch_size: 512
+  num_workers: 2
 
 model:
-  vocab_size: 50257
+  vocab_size: 50304
   hidden_size: 1280
   num_heads: 32
   head_dim: 64

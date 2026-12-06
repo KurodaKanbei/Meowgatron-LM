@@ -6,9 +6,7 @@ import torch
 import torch.distributed as dist
 
 from core.distributed import (
-    data_parallel_group,
     data_parallel_rank,
-    data_parallel_size,
     pipeline_rank,
     pipeline_size,
     rank,
@@ -33,11 +31,6 @@ def _checkpoint_file(path, step=None):
 def save_checkpoint(path, model, optimizer, dataset, progress):
     """DP shares one copy; each pipeline stage writes its own state."""
     root = Path(path)
-    data_state = dataset.state_dict()
-    data_states = [data_state]
-    if data_parallel_size() > 1:
-        data_states = [None] * data_parallel_size()
-        dist.all_gather_object(data_states, data_state, group=data_parallel_group())
     if data_parallel_rank() == 0:
         path = _checkpoint_file(root, progress["steps"])
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -47,7 +40,7 @@ def save_checkpoint(path, model, optimizer, dataset, progress):
                 "model": unwrap_model(model).state_dict(),
                 "optimizer": optimizer.state_dict(),
                 "progress": progress,
-                "data": data_states,
+                "data": dataset.state_dict(),
             },
             temporary_path,
         )
@@ -72,10 +65,8 @@ def load_checkpoint(path, model, optimizer, dataset):
     checkpoint = torch.load(
         _checkpoint_file(path), map_location="cpu", weights_only=True
     )
-    if len(checkpoint["data"]) != data_parallel_size():
-        raise ValueError("Resume requires the same DP world size")
     unwrap_model(model).load_state_dict(checkpoint["model"])
     # Native load_state_dict moves AdamW moments to each Parameter's device.
     optimizer.load_state_dict(checkpoint["optimizer"])
-    dataset.load_state_dict(checkpoint["data"][data_parallel_rank()])
+    dataset.load_state_dict(checkpoint["data"])
     return checkpoint["progress"]

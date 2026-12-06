@@ -1,6 +1,9 @@
 import copy
+import json
+import struct
 from unittest.mock import Mock
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -10,12 +13,12 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
 from core.config import ModelConfig, TrainConfig
-from core.data import TokenDataset
+from core.data import DistributedSequentialSampler, TokenDataset, prepare_dataset
 from core.model import Meow
 from core.training import train
 
 
-def test_text_packing_preserves_document_boundaries_and_target_shift(tmp_path):
+def test_mmididx_prepare_and_dataloader_match_online_packing(tmp_path):
     tokenizer = Tokenizer(
         models.WordLevel(
             {"[UNK]": 0, "<|endoftext|>": 1, "a": 2, "b": 3, "c": 4, "d": 5},
@@ -23,22 +26,67 @@ def test_text_packing_preserves_document_boundaries_and_target_shift(tmp_path):
         )
     )
     tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer_path = tmp_path / "tokenizer.json"
+    tokenizer.save(str(tokenizer_path))
+
     pq.write_table(pa.table({"text": ["a b c", "d"]}), tmp_path / "a.parquet")
-    pq.write_table(pa.table({"text": ["a b c d"]}), tmp_path / "b.parquet")
-    dataset = TokenDataset(
-        [tmp_path / "b.parquet", tmp_path / "a.parquet"], tokenizer, seq_len=3
+    (tmp_path / "b.jsonl").write_text(
+        json.dumps({"text": "a b c d"}) + "\n", encoding="utf-8"
     )
-    initial_state = dataset.state_dict()
-    samples = list(dataset)
+
+    output = tmp_path / "tokens"
+    metadata = prepare_dataset(
+        [tmp_path / "b.jsonl", tmp_path / "a.parquet"],
+        tokenizer_path,
+        output,
+        workers=2,
+    )
+    assert metadata["dtype"] == "uint16"
+    assert metadata["num_docs"] == 3
+    assert metadata["num_tokens"] == 11
+
+    raw_idx = output.with_suffix(".idx").read_bytes()
+    assert raw_idx[:9] == b"MMIDIDX\x00\x00"
+    version, dtype_code, seq_count, doc_count = struct.unpack_from("<QBQQ", raw_idx, 9)
+    assert (version, dtype_code, seq_count, doc_count) == (1, 8, 3, 4)
+    lengths = np.frombuffer(raw_idx, dtype="<i4", count=3, offset=34)
+    pointers = np.frombuffer(raw_idx, dtype="<i8", count=3, offset=34 + 12)
+    assert lengths.tolist() == [4, 2, 5]
+    assert pointers.tolist() == [0, 8, 12]
+
+    dataset = TokenDataset(output, seq_len=3)
+
     stream = torch.tensor([2, 3, 4, 1, 5, 1, 2, 3, 4, 5, 1])
+    assert len(dataset) == 3
+    loader = DataLoader(
+        dataset,
+        batch_size=1,
+        sampler=DistributedSequentialSampler(dataset),
+        num_workers=2,
+    )
+    samples = [(x.squeeze(0), y.squeeze(0)) for x, y in loader]
     assert len(samples) == 3
     torch.testing.assert_close(torch.cat([x for x, _ in samples]), stream[:9])
     torch.testing.assert_close(torch.cat([y for _, y in samples]), stream[1:10])
-    assert list(dataset) == []
-    dataset.load_state_dict(initial_state)
-    for (x, y), (again_x, again_y) in zip(samples, list(dataset), strict=True):
-        torch.testing.assert_close(x, again_x)
-        torch.testing.assert_close(y, again_y)
+
+    # Advancing cursor and reloading resumes at the exact committed sample index.
+    dataset.advance(1)
+    saved = dataset.state_dict()
+    reloaded = TokenDataset(output, seq_len=3)
+    reloaded.load_state_dict(saved)
+    resumed = [
+        (x.squeeze(0), y.squeeze(0))
+        for x, y in DataLoader(
+            reloaded,
+            batch_size=1,
+            sampler=DistributedSequentialSampler(reloaded),
+            num_workers=2,
+        )
+    ]
+    assert len(resumed) == 2
+    for (x, y), (expected_x, expected_y) in zip(resumed, samples[1:], strict=True):
+        torch.testing.assert_close(x, expected_x)
+        torch.testing.assert_close(y, expected_y)
 
 
 def small_model():

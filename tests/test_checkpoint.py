@@ -9,6 +9,8 @@ import pytest
 import torch
 from tokenizers import Tokenizer, models, pre_tokenizers
 
+from core.data import prepare_dataset
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -38,14 +40,23 @@ def make_experiment(tmp_path):
         )
     )
     tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
-    tokenizer.save(str(tokenizer_dir / "tokenizer.json"))
+    tokenizer_path = tokenizer_dir / "tokenizer.json"
+    tokenizer.save(str(tokenizer_path))
+    prepare_dataset(
+        [shards],
+        tokenizer_path,
+        tmp_path / "data/fineweb-edu-10bt/tokens",
+        workers=1,
+    )
     config = tmp_path / "meow.yaml"
     config.write_text("""device: cpu
 seed: 31
 data:
   root: data
+  prefix: fineweb-edu-10bt/tokens
   micro_batch_size: 2
   global_batch_size: 8
+  num_workers: 2
 model:
   vocab_size: 8
   hidden_size: 256
@@ -169,4 +180,4 @@ def test_new_process_resume_matches_uninterrupted_training(
             for key in ("progress", "data"):
                 assert actual[key] == expected[key]
             assert actual["progress"] == {"steps": 3, "tokens_seen": 3 * 8 * 8}
-            assert len(actual["data"]) == dp
+            assert actual["data"] == {"sample_index": 3 * 8}

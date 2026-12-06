@@ -45,8 +45,10 @@ class CheckpointConfig:
 @dataclass(frozen=True)
 class DataConfig:
     root: str = "../data"
+    prefix: str = "fineweb-edu-10bt/tokens"
     micro_batch_size: int = 4
     global_batch_size: int = 4
+    num_workers: int = 0
 
 
 @dataclass(frozen=True)

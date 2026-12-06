@@ -22,13 +22,18 @@ python -m pip install -e '.[cuda]'
 python -m pip install -e '.[npu]'
 ```
 
-按[数据准备](docs/data.md)下载语料和 tokenizer，然后指定数据目录：
+按[数据准备](docs/data.md)下载语料和 tokenizer，指定数据目录并离线预处理为 `MMIDIDX` 格式的 `.bin`/`.idx` 文件（也支持直接复用已有的 `.bin`/`.idx` 数据集，将 `data.prefix` 指向对应前缀即可）：
 
 ```bash
 export MEOWGATRON_DATA_ROOT=/path/to/meowgatron-data
+
+python -m examples.prepare_data \
+  --input "$MEOWGATRON_DATA_ROOT/fineweb-edu-10bt/sample/10BT" \
+  --tokenizer "$MEOWGATRON_DATA_ROOT/tokenizers/gpt2/tokenizer.json" \
+  --output "$MEOWGATRON_DATA_ROOT/fineweb-edu-10bt/tokens"
 ```
 
-在 YAML 中设置 `device`，NVIDIA GPU 使用 `cuda:0`，Ascend NPU 使用 `npu:0`。默认八卡运行 PP4 × DP2，每卡两个 chunk，开启 P2P overlap，并将输出词表分到同一条流水线的四张卡。
+在 YAML 中设置 `device`，NVIDIA GPU 使用 `cuda:0`，Ascend NPU 使用 `npu:0`。默认八卡运行 PP4 × DP2，每卡两个 chunk，开启 P2P overlap 与四卡词表并行（词表向上对齐到 `50304`），DataLoader 使用 `num_workers: 2` 异步预取。
 
 ```bash
 torchrun --standalone --nproc_per_node=8 -m examples.meow --config configs/meow.yaml

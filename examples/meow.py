@@ -10,11 +10,10 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from tokenizers import Tokenizer
 from torch.utils.data import DataLoader
 
 from core.checkpoint import load_checkpoint
-from core.data import TokenDataset
+from core.data import DistributedSequentialSampler, TokenDataset
 from core.distributed import (
     data_parallel_rank,
     data_parallel_size,
@@ -71,23 +70,8 @@ def run_experiment(config_path, config, device):
     if config.data.global_batch_size % local_batch:
         raise ValueError("GBS must be a multiple of per-rank MBS * DP world size")
     data_root = Path(config.data.root)
-    tokenizer_path = data_root / "tokenizers/gpt2/tokenizer.json"
-    tokenizer = Tokenizer.from_file(str(tokenizer_path))
-    dataset = TokenDataset(
-        (data_root / "fineweb-edu-10bt/sample/10BT").glob("*.parquet"),
-        tokenizer,
-        config.model.max_seq_len,
-        rank=data_parallel_rank(),
-        world_size=data_parallel_size(),
-    )
-    if not dataset.files:
-        raise FileNotFoundError(f"No FineWeb-Edu Parquet shards under {data_root}")
-    dataloader = DataLoader(
-        dataset,
-        batch_size=config.data.micro_batch_size,
-        num_workers=0,
-        drop_last=True,
-    )
+    data_prefix = data_root / config.data.prefix
+    dataset = TokenDataset(data_prefix, config.model.max_seq_len)
     torch.manual_seed(config.seed)
     model = Meow(
         config.model,
@@ -127,12 +111,18 @@ def run_experiment(config_path, config, device):
         "pipeline_size": pipeline_size(),
         "parameter_dtype": "float32",
         "torch_version": torch.__version__,
-        "tokenizers_version": importlib.metadata.version("tokenizers"),
-        "data_files": [str(path.relative_to(data_root)) for path in dataset.files],
-        "data_order": "sorted shards, stored rows, packed sample i goes to rank i % DP",
+        "data_prefix": str(data_prefix),
+        "data_dtype": dataset.index.dtype.name,
+        "data_docs": dataset.index.num_docs,
+        "data_tokens": dataset.index.num_tokens,
+        "data_order": "MMIDIDX sequential packed stream, sample i goes to rank i % DP",
         "parameters": parameter_count,
     }
-    manifest_path = data_root / "fineweb-edu-10bt/manifest.json"
+    meta_path = dataset.index.bin_path.with_suffix(".json")
+    if meta_path.is_file():
+        meta = json.loads(meta_path.read_text())
+        run["data_files"] = meta.get("source_files")
+    manifest_path = dataset.index.bin_path.parent / "manifest.json"
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text())
         run["dataset_revision"] = manifest.get("revision")
@@ -141,6 +131,18 @@ def run_experiment(config_path, config, device):
     progress = None
     if config.checkpoint.resume is not None:
         progress = load_checkpoint(config.checkpoint.resume, model, optimizer, dataset)
+    sampler = DistributedSequentialSampler(
+        dataset, rank=data_parallel_rank(), world_size=data_parallel_size()
+    )
+    dataloader = DataLoader(
+        dataset,
+        batch_size=config.data.micro_batch_size,
+        sampler=sampler,
+        num_workers=config.data.num_workers,
+        pin_memory=device.type != "cpu",
+        prefetch_factor=2 if config.data.num_workers > 0 else None,
+        drop_last=True,
+    )
     model = wrap_model(model)
     if rank() == 0:
         (output_dir / "resolved.yaml").write_text(resolved_yaml, encoding="utf-8")
