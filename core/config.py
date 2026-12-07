@@ -30,8 +30,10 @@ class TrainConfig:
 
 @dataclass(frozen=True)
 class DistributedConfig:
+    data_parallel_size: int = 1
     pipeline_layout: list[int] = field(default_factory=lambda: [1])
     virtual_pipeline_size: int = 1
+    tensor_parallel_size: int = 1
     overlap_p2p: bool = False
     vocab_parallel: bool = False
 

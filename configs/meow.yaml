@@ -1,4 +1,4 @@
-# FineWeb-Edu 10BT，GBS 512；DP = 总进程数 / PP。
+# FineWeb-Edu 10BT，GBS 512。
 device: ${oc.env:MEOWGATRON_DEVICE,npu:0}
 seed: 42
 output_root: ../runs/meow
@@ -12,7 +12,7 @@ data:
 
 model:
   vocab_size: 50304
-  hidden_size: 1280
+  hidden_size: 2048
   num_heads: 32
   head_dim: 64
   mlp_hidden_size: ${meow.mul:4,${model.hidden_size}}
@@ -33,9 +33,11 @@ training:
   recompute_modules: [attention]
 
 distributed:
+  data_parallel_size: 2
   # 按模型前向顺序，每个数是一个 chunk 的层数。
-  pipeline_layout: [2, 2, 2, 2, 2, 2, 2, 2]
+  pipeline_layout: [4, 4, 4, 4]
   virtual_pipeline_size: 2
+  tensor_parallel_size: 2
   overlap_p2p: true
   vocab_parallel: true
 

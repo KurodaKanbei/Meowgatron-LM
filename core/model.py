@@ -9,6 +9,23 @@ from core.config import ModelConfig
 from core.mlp import DenseMLP
 
 
+def embed_tokens(
+    token_embedding: nn.Module,
+    position_embedding: nn.Embedding,
+    input_ids: torch.Tensor,
+) -> torch.Tensor:
+    positions = torch.arange(input_ids.size(1), device=input_ids.device)
+    hidden = token_embedding(input_ids) + position_embedding(positions)
+    if torch.is_autocast_enabled(hidden.device.type):
+        return hidden.to(torch.get_autocast_dtype(hidden.device.type))
+    return hidden
+
+
+def rms_norm(norm: nn.RMSNorm, hidden: torch.Tensor) -> torch.Tensor:
+    # Keep fused fp32 RMSNorm with fp32 weights while preserving bf16 residual stream.
+    return norm(hidden.float()).to(hidden.dtype)
+
+
 class TransformerBlock(nn.Module):
     def __init__(
         self,
@@ -42,14 +59,14 @@ class TransformerBlock(nn.Module):
             )
             attention_output = self.attention._forward_qkv(qkv)
         else:
-            attention_output = self.attention(self.attention_norm(hidden))
+            attention_output = self.attention(rms_norm(self.attention_norm, hidden))
         hidden = hidden + attention_output
 
         if self.recompute_mlp:
             # Recompute norm with the MLP when both regions are selected.
             mlp_output = checkpoint(
                 self._norm_mlp if self.recompute_norm else self.mlp,
-                hidden if self.recompute_norm else self.mlp_norm(hidden),
+                hidden if self.recompute_norm else rms_norm(self.mlp_norm, hidden),
                 use_reentrant=False,
                 preserve_rng_state=False,
             )
@@ -59,18 +76,18 @@ class TransformerBlock(nn.Module):
             )
             mlp_output = self.mlp._forward_up(projected)
         else:
-            mlp_output = self.mlp(self.mlp_norm(hidden))
+            mlp_output = self.mlp(rms_norm(self.mlp_norm, hidden))
         return hidden + mlp_output
 
     def _norm_qkv(self, hidden):
         # Include the consumer; native early-stop skips the projection GEMM.
-        return self.attention.qkv(self.attention_norm(hidden))
+        return self.attention.qkv(rms_norm(self.attention_norm, hidden))
 
     def _norm_up(self, hidden):
-        return self.mlp.up(self.mlp_norm(hidden))
+        return self.mlp.up(rms_norm(self.mlp_norm, hidden))
 
     def _norm_mlp(self, hidden):
-        return self.mlp(self.mlp_norm(hidden))
+        return self.mlp(rms_norm(self.mlp_norm, hidden))
 
 
 class Meow(nn.Module):
@@ -100,10 +117,11 @@ class Meow(nn.Module):
         if isinstance(module, (nn.Linear, nn.Embedding)):
             module.weight.normal_(mean=0.0, std=0.02)
 
-    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        length = input_ids.size(1)
-        positions = torch.arange(length, device=input_ids.device)
-        hidden = self.token_embedding(input_ids) + self.position_embedding(positions)
+    def forward(
+        self, input_ids: torch.Tensor, return_hidden: bool = False
+    ) -> torch.Tensor:
+        hidden = embed_tokens(self.token_embedding, self.position_embedding, input_ids)
         for layer in self.layers:
             hidden = layer(hidden)
-        return self.lm_head(self.final_norm(hidden))
+        hidden = rms_norm(self.final_norm, hidden)
+        return hidden if return_hidden else self.lm_head(hidden)

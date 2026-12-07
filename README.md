@@ -9,7 +9,7 @@ Meowgatron-LM 是一个从 PyTorch native 起步的大模型训练框架，希�
 
 ## 开始训练
 
-默认配置训练约 0.44B 的 Meow Transformer，使用 FineWeb-Edu 10BT、GPT-2 tokenizer 和 bf16 混合精度。
+默认配置训练约 0.91B 的 Meow Transformer，使用 FineWeb-Edu 10BT、GPT-2 tokenizer 和 bf16 混合精度。
 模型、batch、学习率等配置都在 [configs/meow.yaml](configs/meow.yaml) 中调整。
 
 使用 Python 3.10+，准备好对应设备的运行环境，选择一项安装：
@@ -33,7 +33,7 @@ python -m examples.prepare_data \
   --output "$MEOWGATRON_DATA_ROOT/fineweb-edu-10bt/tokens"
 ```
 
-在 YAML 中设置 `device`，NVIDIA GPU 使用 `cuda:0`，Ascend NPU 使用 `npu:0`。默认八卡运行 PP4 × DP2，每卡两个 chunk，开启 P2P overlap 与四卡词表并行（词表向上对齐到 `50304`），DataLoader 使用 `num_workers: 2` 异步预取。
+在 YAML 中设置 `device`，NVIDIA GPU 使用 `cuda:0`，Ascend NPU 使用 `npu:0`。默认八卡运行 TP2 × PP2 × DP2 + VPP2，开启 P2P overlap 与四卡词表并行（词表向上对齐到 `50304`），DataLoader 使用 `num_workers: 2` 异步预取。
 
 ```bash
 torchrun --standalone --nproc_per_node=8 -m examples.meow --config configs/meow.yaml
@@ -43,16 +43,16 @@ torchrun --standalone --nproc_per_node=8 -m examples.meow --config configs/meow.
 
 ```bash
 python -m examples.meow --config configs/meow.yaml \
-  'distributed.pipeline_layout=[16]' \
-  distributed.virtual_pipeline_size=1 distributed.overlap_p2p=false \
-  distributed.vocab_parallel=false
+  distributed.data_parallel_size=1 'distributed.pipeline_layout=[16]' \
+  distributed.virtual_pipeline_size=1 distributed.tensor_parallel_size=1 \
+  distributed.overlap_p2p=false distributed.vocab_parallel=false
 ```
 
 各进程按 `LOCAL_RANK` 绑定设备。
 `global_batch_size = micro_batch_size × DP × 梯度累积次数`。
 
-`pipeline_layout` 按前向顺序填写每个 chunk 的层数，`virtual_pipeline_size` 指定每卡的 chunk 数。
-普通 PP4 设置为 `pipeline_layout: [4, 4, 4, 4]`、`virtual_pipeline_size: 1`、`overlap_p2p: false` 和 `vocab_parallel: false`。
+`data_parallel_size`、`tensor_parallel_size`、`pipeline_layout` 和 `virtual_pipeline_size` 分别配置 DP、TP、PP 各 chunk 层数和每卡 chunk 数，启动时校验 `DP × PP × TP == 总进程数`。
+普通 PP4 设置为 `data_parallel_size: 2`（八卡）、`pipeline_layout: [4, 4, 4, 4]`、`virtual_pipeline_size: 1`、`tensor_parallel_size: 1`、`overlap_p2p: false` 和 `vocab_parallel: false`。
 
 `recompute` 可选 `none`、逐层重算的 `full`，
 或通过 `recompute_modules` 选择区域的 `selective`。可选 `attention`（attention core）、
@@ -68,7 +68,7 @@ checkpoint:
 ```
 
 `interval` 按参数更新次数计数，设为 `null` 时仅在正常结束时保存；从头训练将 `resume` 设为 `null`。
-每次保存都保留历史 checkpoint。PP 训练的 `resume` 指向 `checkpoint/` 时恢复最新一步，也可指定 `checkpoint/step-N/` 恢复历史步；单卡或纯 DP 对应 `checkpoint.pt` 和 `checkpoint-step-N.pt`。
+每次保存都保留历史 checkpoint。模型并行（PP 或 TP）训练的 `resume` 指向 `checkpoint/` 时恢复最新一步，也可指定 `checkpoint/step-N/` 恢复历史步；单卡或纯 DP 对应 `checkpoint.pt` 和 `checkpoint-step-N.pt`。
 恢复会新建输出目录，日志的 step 和累计 token 数接续原值。
 `training.max_steps` 是累计更新终点，设为 `null` 时训练到数据耗尽。
 数据分配与读取位置的恢复见[数据准备](docs/data.md#样本语义)。

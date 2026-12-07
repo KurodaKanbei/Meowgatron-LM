@@ -16,10 +16,16 @@ from core.distributed import (
     pipeline_rank,
     pipeline_ranks,
     pipeline_size,
+    rank,
+    tensor_parallel_group,
+    tensor_parallel_rank,
+    tensor_parallel_size,
     unwrap_model,
     vocab_group,
+    vocab_ranks,
     vocab_weight_groups,
 )
+from core.model import embed_tokens, rms_norm
 from core.virtual_pipeline import run_vpp
 from core.vocab_parallel import vocab_parallel_loss
 
@@ -41,9 +47,14 @@ class PipelineStage(nn.Module):
         self.hidden_size = model.token_embedding.embedding_dim
         self.overlap_p2p = overlap_p2p
         self.vocab_parallel = vocab_parallel
-        self.vocab_size = model.token_embedding.num_embeddings
-        self.vocab_start = self.vocab_size * stage_index // pp
-        self.vocab_end = self.vocab_size * (stage_index + 1) // pp
+        tp_vocab_size = model.token_embedding.num_embeddings
+        tp_vocab_start = getattr(model.token_embedding, "vocab_start", 0)
+        sub_start = tp_vocab_size * stage_index // pp if vocab_parallel else 0
+        sub_end = (
+            tp_vocab_size * (stage_index + 1) // pp if vocab_parallel else tp_vocab_size
+        )
+        self.vocab_start = tp_vocab_start + sub_start
+        self._head_vocab_size = sub_end - sub_start
         boundaries = list(accumulate(layout, initial=0))
         self.chunk_layers = [
             range(boundaries[i], boundaries[i + 1])
@@ -64,9 +75,9 @@ class PipelineStage(nn.Module):
             self.final_norm = model.final_norm
         if vocab_parallel and not self.is_first:
             model.lm_head.weight = nn.Parameter(
-                model.lm_head.weight[self.vocab_start : self.vocab_end].detach().clone()
+                model.lm_head.weight[sub_start:sub_end].detach().clone()
             )
-            model.lm_head.out_features = self.vocab_end - self.vocab_start
+            model.lm_head.out_features = sub_end - sub_start
             self.lm_head = model.lm_head
         elif self.is_last:
             self.lm_head = model.lm_head
@@ -82,18 +93,17 @@ class PipelineStage(nn.Module):
     @property
     def head_weight(self):
         if self.is_first:
-            return self.token_embedding.weight[self.vocab_start : self.vocab_end]
+            return self.token_embedding.weight[: self._head_vocab_size]
         return self.lm_head.weight
 
     def forward(self, hidden, chunk=0):
         if self.is_first and chunk == 0:
-            positions = torch.arange(hidden.size(1), device=hidden.device)
-            hidden = self.token_embedding(hidden) + self.position_embedding(positions)
+            hidden = embed_tokens(self.token_embedding, self.position_embedding, hidden)
         for index in self.chunk_layers[chunk]:
             hidden = self.layers[str(index)](hidden)
         if self.is_last and chunk == len(self.chunk_layers) - 1:
-            hidden = self.final_norm(hidden)
-            if not self.vocab_parallel:
+            hidden = rms_norm(self.final_norm, hidden)
+            if not self.vocab_parallel and tensor_parallel_size() == 1:
                 hidden = self.lm_head(hidden)
         return hidden
 
@@ -106,8 +116,8 @@ def sync_shared_gradients(model):
         for peer, group in vocab_weight_groups():
             gradient = weight.grad
             if stage.is_first:
-                start = stage.vocab_size * peer // pipeline_size()
-                end = stage.vocab_size * (peer + 1) // pipeline_size()
+                start = weight.size(0) * peer // pipeline_size()
+                end = weight.size(0) * (peer + 1) // pipeline_size()
                 gradient = gradient[start:end]
             dist.all_reduce(gradient, group=group)
         return
@@ -122,6 +132,7 @@ def pipeline_step(model, microbatches, device, precision):
     ranks = pipeline_ranks()
     count = len(microbatches)
     shape = (*microbatches[0][0].shape, stage.hidden_size)
+    activation_dtype = torch.bfloat16 if precision == "bf16" else torch.float32
     chunks = len(stage.chunk_layers)
     pending = [deque() for _ in range(chunks)]
     step_loss = torch.zeros((), device=device)
@@ -139,7 +150,7 @@ def pipeline_step(model, microbatches, device, precision):
         incoming = None
         if receive:
             peer = ranks[index + (1 if forward else -1)]
-            incoming = torch.empty(shape, dtype=torch.float32, device=device)
+            incoming = torch.empty(shape, dtype=activation_dtype, device=device)
             operations.append(
                 dist.P2POp(dist.irecv, incoming, peer, group=pipeline_group())
             )
@@ -161,14 +172,27 @@ def pipeline_step(model, microbatches, device, precision):
             enabled=precision == "bf16",
         ):
             output = model(hidden, chunk)
-        if stage.is_last and chunk == chunks - 1:
-            if stage.vocab_parallel:
-                head_inputs[microbatch] = output.detach()
-            else:
-                targets = targets.to(device, non_blocking=True)
-                loss = F.cross_entropy(output.float().flatten(0, 1), targets.flatten())
-                step_loss += loss.detach()
-                output = loss / count
+            if stage.is_last and chunk == chunks - 1:
+                if stage.vocab_parallel:
+                    head_inputs[microbatch] = output.detach()
+                else:
+                    targets = targets.to(device, non_blocking=True)
+                    loss = (
+                        vocab_parallel_loss(
+                            output,
+                            stage.head_weight,
+                            targets,
+                            stage.vocab_start,
+                            tensor_parallel_group(),
+                        )
+                        if tensor_parallel_size() > 1
+                        else F.cross_entropy(
+                            output.float().flatten(0, 1), targets.flatten()
+                        )
+                    )
+                    if tensor_parallel_rank() == 0:
+                        step_loss += loss.detach()
+                    output = loss / count
         pending[chunk].append((hidden, output))
         return output
 
@@ -187,12 +211,14 @@ def pipeline_step(model, microbatches, device, precision):
 
     def loss_forward_backward(microbatch):
         nonlocal step_loss
+        src = vocab_ranks()[-1]
+        saved = head_inputs.pop(microbatch) if stage.is_last else None
         hidden = (
-            head_inputs.pop(microbatch)
-            if stage.is_last
-            else torch.empty(shape, dtype=torch.float32, device=device)
+            saved
+            if rank() == src
+            else torch.empty(shape, dtype=activation_dtype, device=device)
         )
-        dist.broadcast(hidden, src=ranks[-1], group=vocab_group())
+        dist.broadcast(hidden, src=src, group=vocab_group())
         hidden.requires_grad_()
         targets = microbatches[microbatch][1].to(device, non_blocking=True)
         context = (
@@ -211,7 +237,8 @@ def pipeline_step(model, microbatches, device, precision):
                 )
             (loss / count).backward()
         if stage.is_last:
-            step_loss += loss.detach()
+            if tensor_parallel_rank() == 0:
+                step_loss += loss.detach()
             decoder_gradients[microbatch] = hidden.grad
 
     if chunks > 1:
@@ -227,6 +254,7 @@ def pipeline_step(model, microbatches, device, precision):
             device,
             stage.overlap_p2p,
             loss=loss_forward_backward if stage.vocab_parallel else None,
+            dtype=activation_dtype,
         )
         return step_loss
 

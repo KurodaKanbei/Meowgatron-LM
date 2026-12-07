@@ -172,6 +172,7 @@ def run_vpp(
     device,
     overlap,
     loss=None,
+    dtype=torch.float32,
 ):
     pp = len(pp_ranks)
     received = {}
@@ -212,7 +213,7 @@ def run_vpp(
                 peer = (action.stage + direction) % pp
                 op = dist.isend
             else:
-                tensor = torch.empty(shape, dtype=torch.float32, device=device)
+                tensor = torch.empty(shape, dtype=dtype, device=device)
                 incoming.append((action, tensor))
                 peer = (action.stage - direction) % pp
                 op = dist.irecv

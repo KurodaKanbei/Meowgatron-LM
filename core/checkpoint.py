@@ -7,9 +7,11 @@ import torch.distributed as dist
 
 from core.distributed import (
     data_parallel_rank,
+    model_parallel_size,
     pipeline_rank,
-    pipeline_size,
     rank,
+    tensor_parallel_rank,
+    tensor_parallel_size,
     unwrap_model,
     world_size,
 )
@@ -17,7 +19,7 @@ from core.distributed import (
 
 def _checkpoint_file(path, step=None):
     path = Path(path)
-    if pipeline_size() == 1:
+    if model_parallel_size() == 1:
         if step is not None:
             return path.with_name(f"{path.stem}-step-{step}{path.suffix}")
         return path
@@ -25,11 +27,16 @@ def _checkpoint_file(path, step=None):
         step = int((path / "latest").read_text())
     if step is not None:
         path = path / f"step-{step}"
-    return path / f"stage-{pipeline_rank()}.pt"
+    name = (
+        f"stage-{pipeline_rank()}.pt"
+        if tensor_parallel_size() == 1
+        else f"stage-{pipeline_rank()}-tp-{tensor_parallel_rank()}.pt"
+    )
+    return path / name
 
 
 def save_checkpoint(path, model, optimizer, dataset, progress):
-    """DP shares one copy; each pipeline stage writes its own state."""
+    """DP shares one copy; each (PP, TP) shard writes its own state."""
     root = Path(path)
     if data_parallel_rank() == 0:
         path = _checkpoint_file(root, progress["steps"])
@@ -45,13 +52,13 @@ def save_checkpoint(path, model, optimizer, dataset, progress):
             temporary_path,
         )
         temporary_path.replace(path)
-        if pipeline_size() == 1:
+        if model_parallel_size() == 1:
             latest = root.with_suffix(".tmp")
             latest.hardlink_to(path)
             latest.replace(root)
     if world_size() > 1:
         dist.barrier()
-    if pipeline_size() > 1:
+    if model_parallel_size() > 1:
         if rank() == 0:
             latest = root / "latest"
             temporary = root / "latest.tmp"

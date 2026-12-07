@@ -13,18 +13,26 @@ from core.config import TrainConfig
 from core.device import synchronize
 from core.distributed import (
     data_parallel_size,
-    pipeline_group,
+    model_parallel_group,
+    model_parallel_size,
     pipeline_rank,
     pipeline_size,
     rank,
+    tensor_parallel_group,
+    tensor_parallel_rank,
+    tensor_parallel_size,
     unwrap_model,
     world_size,
 )
 from core.pipeline import pipeline_step, sync_shared_gradients
+from core.tensor_parallel import is_tp_sharded
+from core.vocab_parallel import vocab_parallel_loss
 
 
 def _native_step(model, microbatches, device, precision):
-    step_loss = 0.0
+    step_loss = torch.zeros((), device=device)
+    tp_enabled = tensor_parallel_size() > 1
+    unwrapped = unwrap_model(model)
     for micro_step, (inputs, targets) in enumerate(microbatches):
         inputs = inputs.to(device, non_blocking=True)
         targets = targets.to(device, non_blocking=True)
@@ -39,25 +47,43 @@ def _native_step(model, microbatches, device, precision):
                 dtype=torch.bfloat16,
                 enabled=precision == "bf16",
             ):
-                logits = model(inputs)
-            loss = F.cross_entropy(logits.float().flatten(0, 1), targets.flatten())
+                if tp_enabled:
+                    hidden = model(inputs, return_hidden=True)
+                    loss = vocab_parallel_loss(
+                        hidden,
+                        unwrapped.lm_head.weight,
+                        targets,
+                        unwrapped.token_embedding.vocab_start,
+                        tensor_parallel_group(),
+                    )
+                else:
+                    logits = model(inputs)
+                    loss = F.cross_entropy(
+                        logits.float().flatten(0, 1), targets.flatten()
+                    )
             (loss / len(microbatches)).backward()
-        step_loss += loss.detach()
-        del logits, loss
+        if tensor_parallel_rank() == 0:
+            step_loss += loss.detach()
+        del loss
     return step_loss
 
 
 def _gradient_norm(model):
-    # Rank zero owns the complete embedding; other vocabulary weights are replicas.
+    # Count each logical weight once across PP tied copies and TP replicated weights.
     stage = unwrap_model(model)
     duplicate = (
         stage.shared_weight if pipeline_size() > 1 and pipeline_rank() != 0 else None
     )
+    include_replicated = tensor_parallel_rank() == 0
     squared = torch.stack(
-        [p.grad.norm().square() for p in model.parameters() if p is not duplicate]
+        [
+            p.grad.norm().square()
+            for p in model.parameters()
+            if p is not duplicate and (include_replicated or is_tp_sharded(p))
+        ]
     ).sum()
-    if pipeline_size() > 1:
-        dist.all_reduce(squared, group=pipeline_group())
+    if model_parallel_size() > 1:
+        dist.all_reduce(squared, group=model_parallel_group())
     return squared.sqrt()
 
 
@@ -161,7 +187,7 @@ def train(
                     f"tokens_per_second={tokens_per_second:.1f}",
                     flush=True,
                 )
-            if grad_norm is None and (pipeline_size() > 1 or writer is not None):
+            if grad_norm is None and (model_parallel_size() > 1 or writer is not None):
                 grad_norm = _gradient_norm(model)
             if writer is not None:
                 for name, value in {
